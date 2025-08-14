@@ -1,0 +1,262 @@
+import os
+import sys
+import subprocess
+import json
+import requests
+import pandas as pd
+import streamlit as st
+from typing import Optional
+
+# ----------------------------
+# Auto-run Streamlit (only if run directly, not inside Streamlit)
+# ----------------------------
+if __name__ == "__main__" and "streamlit" not in sys.argv[0] and os.getenv("STREAMLIT_RUN") != "true":
+    os.environ["STREAMLIT_RUN"] = "true"
+    subprocess.run(["streamlit", "run", sys.argv[0]])
+    sys.exit()
+
+# ----------------------------
+# Hugging Face Configuration
+# ----------------------------
+HF_API_KEY = os.getenv("HF_API_KEY")
+HF_MODEL_CANDIDATES = ["ibm-granite/granite-3.3-2b-instruct"]
+
+def _hf_generate(prompt: str) -> str:
+    if not HF_API_KEY:
+        return "❌ Error: Hugging Face API key not set."
+
+    headers = {"Authorization": f"Bearer {HF_API_KEY}"}
+    last_error = None
+
+    for model in HF_MODEL_CANDIDATES:
+        payload = {
+            "inputs": prompt,
+            "parameters": {
+                "max_new_tokens": 450,
+                "temperature": 0.3,
+                "return_full_text": False
+            }
+        }
+        try:
+            resp = requests.post(
+                f"https://api-inference.huggingface.co/models/{model}",
+                headers=headers,
+                json=payload,
+                timeout=60
+            )
+            if resp.status_code in (503, 524):
+                last_error = f"Model {model} warming/loading, trying next…"
+                continue
+
+            resp.raise_for_status()
+            data = resp.json()
+
+            if isinstance(data, list) and data:
+                for key in ("generated_text", "output_text", "text"):
+                    if key in data[0]:
+                        return data[0][key].strip()
+
+            if isinstance(data, dict):
+                for key in ("generated_text", "output_text", "text"):
+                    if key in data and isinstance(data[key], str):
+                        return data[key].strip()
+
+            return f"⚠️ Unexpected API response from {model}:\n{json.dumps(data, indent=2)[:1200]}"
+
+        except requests.exceptions.HTTPError as e:
+            if resp.status_code in (401, 403, 404):
+                last_error = f"{model}: {resp.status_code} - {resp.text[:200]}"
+                continue
+            return f"❌ API Request Error ({model}): {e} - {resp.text[:300]}"
+        except requests.exceptions.Timeout:
+            last_error = f"{model}: request timed out"
+            continue
+        except Exception as e:
+            last_error = f"{model}: {e}"
+            continue
+
+    return f"❌ All models failed. Last error: {last_error or 'Unknown error'}"
+
+# ----------------------------
+# Prompt Builder
+# ----------------------------
+def build_finance_prompt(
+    question: str,
+    df: pd.DataFrame,
+    persona: str,
+    monthly_income: Optional[float],
+    savings_rate: Optional[float],
+    risk: Optional[str],
+    horizon_years: Optional[int]
+) -> str:
+    MAX_ROWS = 200
+    df_for_ai = df.tail(MAX_ROWS)
+    table_text = df_for_ai.to_csv(index=False)
+
+    income_text = f"{monthly_income:.2f}" if monthly_income is not None else "unknown"
+    sr_text = f"{savings_rate:.1f}%" if savings_rate is not None else "unknown"
+    risk_text = risk or "unspecified"
+    horizon_text = f"{horizon_years} years" if horizon_years else "unspecified"
+
+    return f"""
+You are a practical personal-finance assistant.  
+User persona: {persona}  
+Monthly income: ₹{income_text}  
+Savings rate: {sr_text}  
+Risk tolerance: {risk_text}  
+Investment horizon: {horizon_text}  
+
+Transaction history (CSV format):  
+{table_text}  
+
+Question: {question}  
+
+Provide a clear, structured, and friendly answer with examples where relevant.
+"""
+
+# ----------------------------
+# Baseline Recommendations
+# ----------------------------
+def baseline_recommendations(
+    persona: str,
+    monthly_income: Optional[float],
+    savings_rate: Optional[float],
+    risk: Optional[str],
+    horizon_years: Optional[int]
+) -> dict:
+    mi = monthly_income or 0.0
+    sr = (savings_rate or 20.0) / 100.0
+    needs = mi * 0.50 if mi else None
+    wants = mi * 0.30 if mi else None
+    save_target = mi * sr if mi else None
+    emergency_target = mi * 3 if mi else None
+
+    alloc = {
+        "Conservative": "20% 📉 equity index funds, 80% 💰 debt (PPF/FD/Liquid fund)",
+        "Moderate": "60% 📊 equity index funds, 40% 💵 debt",
+        "Aggressive": "80% 📈 equity index funds, 20% 💵 debt"
+    }.get((risk or "Moderate").title(), "60% equity, 40% debt")
+
+    notes = []
+    if persona == "Student":
+        notes.append("🎯 Automate small SIPs; prioritize building a ₹50k–₹1L emergency buffer.")
+        notes.append("⚠️ Avoid credit card revolvers and BNPL debt.")
+    else:
+        notes.append("🏦 Max employer benefits (EPF/NPS match), then low-cost index SIPs.")
+        notes.append("🛡️ Get term insurance & health coverage before higher equity risk.")
+
+    if horizon_years and horizon_years < 3:
+        notes.append("⏳ Short horizon: keep most funds in low-volatility debt/liquid funds.")
+    elif horizon_years and horizon_years >= 7:
+        notes.append("🚀 Long horizon: equity index SIPs can be a larger share with periodic rebalancing.")
+
+    return {
+        "💡 50/30/20 Rule": {
+            "Needs 🏠": None if needs is None else round(needs, 2),
+            "Wants 🍿": None if wants is None else round(wants, 2),
+            "SavingsTarget 💰": None if save_target is None else round(save_target, 2)
+        },
+        "🆘 Emergency Fund Target": None if emergency_target is None else round(emergency_target, 2),
+        "📌 Suggested Allocation": alloc,
+        "📝 Notes": notes
+    }
+
+# ----------------------------
+# Streamlit UI
+# ----------------------------
+st.set_page_config(page_title="Finance Chatbot 💰", page_icon="💰", layout="wide")
+
+# Custom CSS
+st.markdown("""
+    <style>
+    body { background-color: #f0f7ff; font-size: 18px; }
+    .main { background-color: #ffffff; padding: 20px; border-radius: 10px; }
+    h1 { color: #1e3d59; font-size: 40px !important; }
+    h2, h3 { color: #3a6ea5; }
+    .sidebar .sidebar-content { background-color: #e3f2fd; font-size: 18px; }
+    </style>
+""", unsafe_allow_html=True)
+
+st.title("💰 **Smart Finance Chatbot**")
+st.caption("📚 *Educational guidance only — not financial advice.*")
+
+with st.sidebar:
+    st.markdown("### 📂 Upload your data")
+    uploaded_file = st.file_uploader("Upload CSV", type="csv")
+    st.markdown("---")
+    st.markdown("### 👤 Profile")
+    persona = st.radio("You are a…", options=["Student 🎓", "Professional 💼"], index=1)
+    col1, col2 = st.columns(2)
+    with col1:
+        monthly_income = st.number_input("💵 Monthly income (₹)", min_value=0.0, step=1000.0, value=0.0)
+    with col2:
+        savings_rate = st.number_input("💰 Target savings %", min_value=0.0, max_value=100.0, step=1.0, value=20.0)
+
+    risk = st.selectbox("📊 Risk tolerance", ["Conservative 🐢", "Moderate ⚖️", "Aggressive 🦅"], index=1)
+    horizon_years = st.number_input("📅 Investment horizon (years)", min_value=0, max_value=60, step=1, value=5)
+
+if uploaded_file is not None:
+    df = pd.read_csv(uploaded_file)
+else:
+    st.info("📄 No file uploaded. Using sample data.")
+    df = pd.DataFrame({
+        "date": ["2025-08-01", "2025-08-02", "2025-08-05"],
+        "description": ["Rent Payment", "Supermarket", "Netflix"],
+        "amount": [12000, 4500, 800],
+        "category": ["Rent", "Groceries", "Entertainment"]
+    })
+
+st.write("### 📊 Transactions")
+st.dataframe(df, use_container_width=True)
+
+if st.button("📈 Generate budget summary"):
+    if "amount" in df and "category" in df:
+        summary = df.groupby("category")["amount"].sum()
+        st.bar_chart(summary)
+    else:
+        st.warning("⚠️ Your CSV needs 'amount' and 'category' columns.")
+
+st.write("---")
+st.subheader("🤖 Ask Finance AI")
+
+question = st.text_input("💬 Ask anything about your spending, budgeting, or investing:")
+
+colA, colB = st.columns(2)
+with colA:
+    ask_btn = st.button("💡 Get AI Answer")
+with colB:
+    rec_btn = st.button("📋 Get Tailored Recommendations")
+
+def show_baseline_and_ai(user_question: str):
+    base = baseline_recommendations(
+        persona=persona.replace(" 🎓", "").replace(" 💼", ""),
+        monthly_income=monthly_income if monthly_income > 0 else None,
+        savings_rate=savings_rate,
+        risk=risk.split()[0],
+        horizon_years=horizon_years if horizon_years > 0 else None
+    )
+    with st.expander("📌 Baseline plan (rules of thumb)"):
+        st.json(base, expanded=True)
+
+    prompt = build_finance_prompt(
+        question=user_question,
+        df=df,
+        persona=persona.replace(" 🎓", "").replace(" 💼", ""),
+        monthly_income=monthly_income if monthly_income > 0 else None,
+        savings_rate=savings_rate,
+        risk=risk.split()[0],
+        horizon_years=horizon_years if horizon_years > 0 else None
+    )
+
+    with st.spinner("🤔 AI is thinking…"):
+        ai_text = _hf_generate(prompt)
+
+    st.success("✅ AI Answer:")
+    st.write(ai_text)
+
+if ask_btn and question.strip():
+    show_baseline_and_ai(question.strip())
+
+if rec_btn:
+    default_q = "Give me a tailored plan to save, invest, and budget based on my profile and transactions."
+    show_baseline_and_ai(question.strip() or default_q)
